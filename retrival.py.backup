@@ -1,0 +1,165 @@
+﻿from sentence_transformers import SentenceTransformer
+import os
+import json
+import faiss
+import numpy as np
+
+# ================= 配置参数 =================
+DB_PATH = "./vector_db"             
+MODEL_NAME = os.getenv("ST_MODEL_NAME", "BAAI/bge-large-zh-v1.5")
+TOP_K = 5
+RETURN_EMBEDDING = True
+
+# HuggingFace缓存设置
+if os.path.exists("C:\\hf_cache\\sbert\\models--BAAI--bge-large-zh-v1.5"):
+    _DEFAULT_HF_HOME = "C:\\hf_cache"
+else:
+    _DEFAULT_HF_HOME = os.path.abspath("./hf_cache")
+HF_HOME = os.getenv("HF_HOME", _DEFAULT_HF_HOME)
+os.environ.setdefault("HF_HOME", HF_HOME)
+os.environ.setdefault("HUGGINGFACE_HUB_CACHE", os.path.join(HF_HOME, "hub"))
+os.environ.setdefault("SENTENCE_TRANSFORMERS_HOME", os.path.join(HF_HOME, "sbert"))
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
+class KnowledgeRetriever:
+    def __init__(self):
+        print(f"1. 正在加载模型: {MODEL_NAME} ...")
+        print(f"   HF_HOME={os.environ['HF_HOME']}")
+        st_device = os.getenv("ST_DEVICE")
+        self.model = SentenceTransformer(MODEL_NAME, device=st_device)
+        print(f"   模型加载完成，device={self.model.device}")
+        
+        print(f"2. 加载向量数据库: {DB_PATH} ...")
+        if not os.path.exists(DB_PATH):
+            raise FileNotFoundError(f"找不到数据库文件夹 {DB_PATH}")
+        
+        index_path = os.path.join(DB_PATH, "faiss.index")
+        chunks_path = os.path.join(DB_PATH, "chunks.json")
+        
+        if not os.path.exists(index_path) or not os.path.exists(chunks_path):
+            raise FileNotFoundError(f"找不到索引文件，请先运行 handle_faiss.py")
+        
+        self.index = faiss.read_index(index_path)
+        self.chunks = []
+        self.metadatas = []
+        with open(chunks_path, 'r', encoding='utf-8') as f:
+            for line in f:
+                data = json.loads(line)
+                self.chunks.append(data['text'])
+                self.metadatas.append(data['metadata'])
+        
+        print(f"   数据库加载成功！共 {len(self.chunks)} 个文本块")
+
+    def get_query_embedding(self, query):
+        instruction = "为这个句子生成表示以用于检索相关文章："
+        return self.model.encode(instruction + query, normalize_embeddings=True)
+
+    def search(self, query, k=TOP_K, return_embedding=RETURN_EMBEDDING):
+        query_vec = self.get_query_embedding(query)
+        query_vec_np = np.array([query_vec], dtype='float32')
+        scores, indices = self.index.search(query_vec_np, k)
+        
+        results = {
+            'documents': [[self.chunks[i] for i in indices[0]]],
+            'metadatas': [[self.metadatas[i] for i in indices[0]]],
+            'distances': [scores[0].tolist()],
+            'indices': [indices[0].tolist()]
+        }
+        
+        if return_embedding:
+            retrieved_embeddings = []
+            for idx in indices[0]:
+                emb = self.index.reconstruct(int(idx))
+                retrieved_embeddings.append(emb.tolist())
+            results['embeddings'] = [retrieved_embeddings]
+        
+        return results
+
+def format_result(results):
+    if not results['documents']:
+        return "没有找到相关结果。"
+        
+    output = ""
+    docs = results['documents'][0]
+    metas = results['metadatas'][0]
+    scores = results['distances'][0]
+    
+    for i, (doc, meta, score) in enumerate(zip(docs, metas, scores)):
+        source = meta.get('source', '未知文件')
+        page = meta.get('page', '未知页码')
+        doc_len = len(doc)
+        
+        output += f"\n=== 结果 #{i+1} (相似度: {score:.4f}) ===\n"
+        output += f"来源: {source} (第 {page} 页) | 长度: {doc_len} 字\n"
+        output += f"内容: {doc}\n"
+        output += "-" * 30 + "\n"
+        
+    return output
+
+def get_best_answer(results, max_length=None):
+    if not results['documents'] or not results['documents'][0]:
+        return None, None
+    
+    docs = results['documents'][0]
+    scores = results['distances'][0]
+    metas = results['metadatas'][0]
+    
+    embedding = None
+    if 'embeddings' in results and results['embeddings'][0]:
+        embedding = results['embeddings'][0][0]
+    
+    best_idx = 0
+    best_doc = docs[best_idx]
+    best_meta = metas[best_idx]
+    
+    if max_length and len(best_doc) > max_length:
+        best_doc = best_doc[:max_length]
+    
+    return {
+        'answer': best_doc,
+        'embedding': embedding,
+        'score': scores[best_idx],
+        'metadata': best_meta,
+        'length': len(best_doc)
+    }, results
+
+if __name__ == "__main__":
+    try:
+        retriever = KnowledgeRetriever()
+        print("\n=== 运营商知识库检索系统启动 ===")
+        print("输入 'q' 或 'exit' 退出程序")
+        print("输入 'mode' 切换显示模式\n")
+        
+        show_all = True
+        
+        while True:
+            user_query = input("请输入问题 (或输入 'mode' 切换显示模式): ").strip()
+            if user_query.lower() in ['q', 'exit']:
+                break
+            if user_query.lower() == 'mode':
+                show_all = not show_all
+                print(f"已切换到 {'显示所有结果' if show_all else '仅显示最佳答案'} 模式\n")
+                continue
+            if not user_query:
+                continue
+                
+            print(f"正在检索: {user_query} ...")
+            results = retriever.search(user_query)
+            
+            if show_all:
+                print(format_result(results))
+            else:
+                best, _ = get_best_answer(results)
+                if best:
+                    print(f"\n最佳答案 (相似度: {best['score']:.4f}, 长度: {best['length']} 字):")
+                    print(f"来源: {best['metadata'].get('source', '未知')} (第 {best['metadata'].get('page', '?')} 页)")
+                    print(f"内容: {best['answer']}\n")
+                else:
+                    print("未找到合适的答案\n")
+            
+    except Exception as e:
+        print(f"\n发生错误: {e}")
+        import traceback
+        traceback.print_exc()

@@ -1,0 +1,431 @@
+from sentence_transformers import SentenceTransformer
+import os
+import json
+import faiss
+import numpy as np
+import re
+
+# ================= 配置参数 =================
+# 必须与 handle_faiss.py 中的配置完全一致
+DB_PATH = "./vector_db"             
+MODEL_NAME = os.getenv("ST_MODEL_NAME", "BAAI/bge-large-zh-v1.5")
+TOP_K = 10  # 增加到10个候选，用于重排序
+RETURN_EMBEDDING = True  # 是否返回embedding用于评分
+
+# HuggingFace缓存设置（与 handle_faiss.py 一致）
+if os.path.exists("C:\\hf_cache\\sbert\\models--BAAI--bge-large-zh-v1.5"):
+    _DEFAULT_HF_HOME = "C:\\hf_cache"
+else:
+    _DEFAULT_HF_HOME = os.path.abspath("./hf_cache")
+HF_HOME = os.getenv("HF_HOME", _DEFAULT_HF_HOME)
+os.environ.setdefault("HF_HOME", HF_HOME)
+os.environ.setdefault("HUGGINGFACE_HUB_CACHE", os.path.join(HF_HOME, "hub"))
+os.environ.setdefault("SENTENCE_TRANSFORMERS_HOME", os.path.join(HF_HOME, "sbert"))
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
+def extract_time_entities(text):
+    """
+    从文本中提取时间实体（年份、季度、半年等）
+    返回: {"years": [2022, 2023], "quarters": ["Q1", "Q3"], "half_years": ["上半年"]}
+    """
+    entities = {"years": [], "quarters": [], "half_years": [], "months": []}
+    
+    # 提取年份（2020-2099）
+    year_pattern = r'(20[2-9]\d)年?'
+    years = re.findall(year_pattern, text)
+    entities["years"] = [int(y) for y in years]
+    
+    # 提取季度
+    quarter_patterns = [
+        r'第([一二三四1-4])季度',
+        r'([一二三四1-4])季度',
+        r'Q([1-4])'
+    ]
+    for pattern in quarter_patterns:
+        quarters = re.findall(pattern, text)
+        for q in quarters:
+            if q in ['一', '1']:
+                entities["quarters"].append('Q1')
+            elif q in ['二', '2']:
+                entities["quarters"].append('Q2')
+            elif q in ['三', '3']:
+                entities["quarters"].append('Q3')
+            elif q in ['四', '4']:
+                entities["quarters"].append('Q4')
+    
+    # 提取半年
+    if '上半年' in text or '前半年' in text:
+        entities["half_years"].append('上半年')
+    if '下半年' in text or '后半年' in text:
+        entities["half_years"].append('下半年')
+    
+    # 去重
+    entities["years"] = list(set(entities["years"]))
+    entities["quarters"] = list(set(entities["quarters"]))
+    entities["half_years"] = list(set(entities["half_years"]))
+    
+    return entities
+
+def calculate_time_match_score(query_time, doc_time):
+    """
+    计算时间匹配得分（0-1之间）
+    完全匹配=1.0, 部分匹配=0.5, 不匹配=0.0
+    """
+    score = 0.0
+    match_count = 0
+    total_count = 0
+    
+    # 年份匹配（最重要）
+    if query_time["years"]:
+        total_count += 1
+        if doc_time["years"]:
+            if any(y in doc_time["years"] for y in query_time["years"]):
+                score += 1.0
+                match_count += 1
+    
+    # 季度匹配
+    if query_time["quarters"]:
+        total_count += 1
+        if doc_time["quarters"]:
+            if any(q in doc_time["quarters"] for q in query_time["quarters"]):
+                score += 0.8
+                match_count += 1
+    
+    # 半年匹配
+    if query_time["half_years"]:
+        total_count += 1
+        if doc_time["half_years"]:
+            if any(h in doc_time["half_years"] for h in query_time["half_years"]):
+                score += 0.7
+                match_count += 1
+    
+    # 如果问题没有明确时间，返回中性分数
+    if total_count == 0:
+        return 0.5
+    
+    # 归一化得分
+    return score / total_count if total_count > 0 else 0.5
+
+class KnowledgeRetriever:
+    def __init__(self):
+        print(f"1. 正在加载模型: {MODEL_NAME} ...")
+        print(f"   HF_HOME={os.environ['HF_HOME']}")
+        print(f"   SENTENCE_TRANSFORMERS_HOME={os.environ['SENTENCE_TRANSFORMERS_HOME']}")
+        st_device = os.getenv("ST_DEVICE")
+        self.model = SentenceTransformer(MODEL_NAME, device=st_device)
+        print(f"   模型加载完成，device={self.model.device}")
+        
+        print(f"2. 加载向量数据库: {DB_PATH} ...")
+        if not os.path.exists(DB_PATH):
+            raise FileNotFoundError(f"找不到数据库文件夹 {DB_PATH}，请检查路径。")
+        
+        # 加载 FAISS 索引
+        index_path = os.path.join(DB_PATH, "faiss.index")
+        chunks_path = os.path.join(DB_PATH, "chunks.json")
+        
+        if not os.path.exists(index_path) or not os.path.exists(chunks_path):
+            raise FileNotFoundError(f"找不到 faiss.index 或 chunks.json，请先运行 handle_faiss.py 构建索引。")
+        
+        self.index = faiss.read_index(index_path)
+        
+        # 加载所有文本块和元数据
+        self.chunks = []
+        self.metadatas = []
+        with open(chunks_path, 'r', encoding='utf-8') as f:
+            for line in f:
+                data = json.loads(line)
+                self.chunks.append(data['text'])
+                self.metadatas.append(data['metadata'])
+        
+        print(f"   数据库加载成功！共 {len(self.chunks)} 个文本块")
+
+    def get_query_embedding(self, query):
+        """
+        核心点：BGE模型在检索时，Query需要加上特定的指令前缀。
+        这是模型训练时的设定，能显著提升召回准确率。
+        官方instruction："Represent this sentence for searching relevant passages:"
+        """
+        instruction = "Represent this sentence for searching relevant passages: "
+        return self.model.encode(instruction + query, normalize_embeddings=True)
+
+    def search(self, query, k=TOP_K, return_embedding=RETURN_EMBEDDING, use_rerank=True):
+        """
+        执行向量检索
+        
+        Args:
+            query: 查询文本
+            k: 返回结果数量
+            return_embedding: 是否返回embedding
+            use_rerank: 是否使用重排序（默认True）
+        """
+        # 1. 向量化问题
+        query_vec = self.get_query_embedding(query)
+        
+        # 2. 在 FAISS 中搜索（返回相似度分数和索引）
+        # FAISS IndexFlatIP 返回的是内积分数，因为向量已归一化，所以等价于余弦相似度
+        query_vec_np = np.array([query_vec], dtype='float32')
+        scores, indices = self.index.search(query_vec_np, k)
+        
+        # 3. 构建返回结果
+        results = {
+            'documents': [[self.chunks[i] for i in indices[0]]],
+            'metadatas': [[self.metadatas[i] for i in indices[0]]],
+            'distances': [scores[0].tolist()],  # 余弦相似度分数（越大越相似）
+            'indices': [indices[0].tolist()]  # 返回索引方便后续处理
+        }
+        
+        # 如果需要返回embedding用于评分
+        if return_embedding:
+            # 获取检索到的文本块的embedding
+            retrieved_embeddings = []
+            for idx in indices[0]:
+                # 从FAISS索引中重建向量
+                emb = self.index.reconstruct(int(idx))
+                retrieved_embeddings.append(emb.tolist())
+            results['embeddings'] = [retrieved_embeddings]
+        
+        # 4. 重排序（如果启用）
+        if use_rerank:
+            results = rerank_results(query, results)
+        
+        return results
+
+def rerank_results(query, results):
+    """
+    重排序：使用多维度特征对候选答案进行二次排序
+    
+    特征：
+    1. 向量相似度（原始分数）- 权重35%
+    2. 关键词匹配度 - 权重25%
+    3. 时间匹配度（年份、季度等）- 权重30%
+    4. 答案完整性（长度适中性）- 权重10%
+    """
+    if not results['documents'] or not results['documents'][0]:
+        return results
+    
+    docs = results['documents'][0]
+    scores = results['distances'][0]
+    metas = results['metadatas'][0]
+    
+    # 提取查询关键词和时间实体
+    query_words = set(re.findall(r'[\u4e00-\u9fa5]+', query))
+    query_chars = set(query.replace(' ', ''))
+    query_time = extract_time_entities(query)
+    
+    # 硬过滤：如果查询有明确年份要求，先过滤年份不匹配的文档
+    has_year_requirement = len(query_time['years']) > 0
+    
+    reranked = []
+    for i, (doc, score, meta) in enumerate(zip(docs, scores, metas)):
+        doc_time = extract_time_entities(doc)
+        
+        # 硬过滤逻辑：查询要求特定年份，但文档有不同年份，直接跳过
+        if has_year_requirement and doc_time['years']:
+            if not (set(query_time['years']) & set(doc_time['years'])):
+                # 年份完全不匹配，跳过此文档
+                continue
+        # 特征1: 向量相似度（归一化到0-1）
+        vec_score = max(0, min(1, score))  # 余弦相似度已在[-1,1]，通常>0
+        
+        # 特征2: 关键词匹配度
+        doc_words = set(re.findall(r'[\u4e00-\u9fa5]+', doc))
+        if query_words:
+            word_match = len(query_words & doc_words) / len(query_words)
+        else:
+            word_match = 0
+        
+        # 字符级匹配（补充）
+        doc_chars = set(doc.replace(' ', ''))
+        if query_chars:
+            char_match = len(query_chars & doc_chars) / len(query_chars)
+        else:
+            char_match = 0
+        
+        keyword_score = (word_match * 0.7 + char_match * 0.3)
+        
+        # 特征3: 时间匹配度
+        time_score = calculate_time_match_score(query_time, doc_time)
+        
+        # 特征4: 答案完整性（长度适中性）
+        # 理想长度200-500字，过短或过长都降低分数
+        doc_len = len(doc)
+        if 200 <= doc_len <= 500:
+            length_score = 1.0
+        elif doc_len < 200:
+            length_score = 0.5 + (doc_len / 200) * 0.5
+        else:  # > 500
+            length_score = max(0.3, 1.0 - (doc_len - 500) / 1000)
+        
+        # 综合得分（年份匹配的文档已通过硬过滤）
+        final_score = (
+            vec_score * 0.35 +       # 向量相似度 35%
+            keyword_score * 0.25 +   # 关键词匹配 25%
+            time_score * 0.30 +      # 时间匹配 30%
+            length_score * 0.10      # 长度适中性 10%
+        )
+        
+        reranked.append({
+            'index': i,
+            'doc': doc,
+            'meta': meta,
+            'original_score': score,
+            'final_score': final_score,
+            'features': {
+                'vec': vec_score,
+                'keyword': keyword_score,
+                'time': time_score,
+                'length': length_score
+            }
+        })
+    
+    # 按综合得分重新排序
+    reranked.sort(key=lambda x: x['final_score'], reverse=True)
+    
+    # 重建results结构
+    reranked_results = {
+        'documents': [[item['doc'] for item in reranked]],
+        'metadatas': [[item['meta'] for item in reranked]],
+        'distances': [[item['final_score'] for item in reranked]],
+        'indices': [[item['index'] for item in reranked]],
+        'rerank_info': [item['features'] for item in reranked]  # 保存特征分数用于调试
+    }
+    
+    # 保留embedding（如果有）
+    if 'embeddings' in results and results['embeddings']:
+        original_embeddings = results['embeddings'][0]
+        reranked_results['embeddings'] = [[original_embeddings[item['index']] for item in reranked]]
+    
+    return reranked_results
+
+def format_result(results):
+    """
+    格式化输出结果
+    """
+    if not results['documents']:
+        return "没有找到相关结果。"
+        
+    output = ""
+    # 取第一个 query 的结果
+    docs = results['documents'][0]
+    metas = results['metadatas'][0]
+    scores = results['distances'][0]
+    
+    for i, (doc, meta, score) in enumerate(zip(docs, metas, scores)):
+        # FAISS IndexFlatIP 返回的是内积（余弦相似度），值越大越相似，范围 [-1, 1]
+        score_str = f"{score:.4f}" 
+        
+        source = meta.get('source', '未知文件')
+        page = meta.get('page', '未知页码')
+        doc_len = len(doc)
+        
+        output += f"\n=== 结果 #{i+1} (相似度: {score_str}) ===\n"
+        output += f"来源: {source} (第 {page} 页) | 长度: {doc_len} 字\n"
+        output += f"内容: {doc}\n"
+        output += "-" * 30 + "\n"
+        
+    return output
+
+def get_best_answer(results, max_length=None, score_threshold=0.5):
+    """
+    从检索结果中选择最佳答案
+    注意：如果使用了重排序，scores是综合得分，阈值需调整
+    
+    策略：
+    1. 重排序后直接取Top-1（已经过多维度评估）
+    2. 如果得分差距很小，考虑答案融合
+    3. 过滤明显不相关的结果
+    """
+    if not results['documents'] or not results['documents'][0]:
+        return None, None
+    
+    docs = results['documents'][0]
+    scores = results['distances'][0]
+    metas = results['metadatas'][0]
+    
+    # 如果有embedding，返回第一个（重排序后的最佳）
+    embedding = None
+    if 'embeddings' in results and results['embeddings'][0]:
+        embedding = results['embeddings'][0][0]
+    
+    # 检查是否有重排序信息
+    is_reranked = 'rerank_info' in results
+    
+    # 调整阈值（重排序后的综合得分通常较低）
+    if is_reranked:
+        score_threshold = 0.4  # 重排序后的综合得分阈值
+    
+    # 过滤低分结果
+    valid_indices = [i for i, s in enumerate(scores) if s >= score_threshold]
+    if not valid_indices:
+        # 如果全部低于阈值，还是取最高分的
+        valid_indices = [0]
+    
+    best_idx = valid_indices[0]
+    best_score = scores[best_idx]
+    best_doc = docs[best_idx]
+    best_meta = metas[best_idx]
+    
+    # 策略：重排序后，如果Top-1得分明显领先或得分很高，直接返回
+    score_gap = best_score - scores[valid_indices[1]] if len(valid_indices) > 1 else 1.0
+    
+    if best_score > 0.65 or score_gap > 0.08:
+        # 明显最优答案
+        strategy = 'reranked_best' if is_reranked else 'single_best'
+    else:
+        # 得分接近，考虑选择长度适中的
+        candidates = [i for i in valid_indices[:3] if scores[best_idx] - scores[i] < 0.05]
+        if len(candidates) > 1:
+            # 选择长度在250-400之间的，或者最长的
+            mid_length_candidates = [i for i in candidates if 250 <= len(docs[i]) <= 400]
+            if mid_length_candidates:
+                best_idx = mid_length_candidates[0]
+            else:
+                best_idx = max(candidates, key=lambda i: len(docs[i]))
+            
+            best_doc = docs[best_idx]
+            best_score = scores[best_idx]
+            best_meta = metas[best_idx]
+            strategy = 'length_optimized'
+        else:
+            strategy = 'reranked_best' if is_reranked else 'single_best'
+    
+    # 如果指定了最大长度，截断答案
+    if max_length and len(best_doc) > max_length:
+        best_doc = best_doc[:max_length]
+    
+    result = {
+        'answer': best_doc,
+        'embedding': embedding,
+        'score': best_score,
+        'metadata': best_meta,
+        'length': len(best_doc),
+        'strategy': strategy
+    }
+    
+    # 添加重排序调试信息
+    if is_reranked and best_idx < len(results['rerank_info']):
+        result['rerank_features'] = results['rerank_info'][best_idx]
+    
+    return result, results
+
+if __name__ == "__main__":
+    try:
+        retriever = KnowledgeRetriever()
+        print("\n=== 运营商知识库检索系统启动 ===")
+        print("输入 'q' 或 'exit' 退出程序\n")
+        
+        while True:
+            user_query = input("请输入问题: ").strip()
+            if user_query.lower() in ['q', 'exit']:
+                break
+            if not user_query:
+                continue
+                
+            print(f"正在检索: {user_query} ...")
+            results = retriever.search(user_query)
+            print(format_result(results))
+            
+    except Exception as e:
+        print(f"\n发生错误: {e}")
